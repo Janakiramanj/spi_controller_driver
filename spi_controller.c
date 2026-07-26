@@ -37,7 +37,14 @@
 struct my_spi { //this is the spi controllers private data
 	void __iomem *regs;
 	struct clk *clk;
-	int irq;};
+	int irq;
+struct completion done;
+struct dma_chan *tx_dma_chan;
+struct dma_chan *rx_dma_chan;
+
+phys_addr_t phys_base;
+};
+
 
 static int my_spi_probe(struct platform_device *pdev)
 {
@@ -64,7 +71,7 @@ static int my_spi_probe(struct platform_device *pdev)
 	
 
         struct resource *res;
-
+int ret;
 	//struct resource tells the driver where the SPI controller's hardware registers are physically located in memory
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM,0);//It retrieves the hardware resource (such as the register memory region) described in the Device Tree. The returned struct resource contains the physical start address, end address, and type of the resource.
@@ -84,7 +91,39 @@ static int my_spi_probe(struct platform_device *pdev)
 	if(!res)
 		return -ENODEV;
 
+/*save the physical address for dma*/
+	ms->phys_base = res->start;
+
 	ms->regs = ioremap(res->start, resource_size(res));
+
+	/* Get SPI IRQ number from Device Tree */
+ms->irq = platform_get_irq(pdev, 0);
+if (ms->irq < 0)
+        return ms->irq;
+
+/* Register Interrupt Service Routine */
+ret = devm_request_irq(&pdev->dev,
+                       ms->irq,
+                       my_spi_irq_handler,
+                       0,
+                       dev_name(&pdev->dev),
+                       ms);
+
+if (ret)
+        return ret;
+
+/* Initialize completion */
+init_completion(&ms->done);
+
+/* Request DMA channels */
+ms->tx_dma_chan = dma_request_chan(&pdev->dev, "tx");
+if (IS_ERR(ms->tx_dma_chan))
+        return PTR_ERR(ms->tx_dma_chan);
+
+ms->rx_dma_chan = dma_request_chan(&pdev->dev, "rx");
+if (IS_ERR(ms->rx_dma_chan))
+        return PTR_ERR(ms->rx_dma_chan);
+
 
 	ms->clk = clk_get(&pdev->dev, NULL);//just asking the clk
 	//ms->clk is of type struct clk*linux has many clocks by passing &pdev->dev we are asking clk for this device 
@@ -92,7 +131,6 @@ static int my_spi_probe(struct platform_device *pdev)
 	if(IS_ERR(ms->clk))
 		return PTR_ERR(ms->clk);
 
-	int ret;
 
 	ret = clk_prepare_enable(ms->clk);// to turn on the clk
 
@@ -110,12 +148,102 @@ static int my_spi_probe(struct platform_device *pdev)
 	ctrl->setup = my_spi_setup;
 
 	ctrl->transfer_one = my_spi_transfer_one;/*when data is transferred this function will be called */
+
+#if 0
+	/*Only the master (SPI controller) controls the CS pin.*/
+	ctlr->use_gpio_descriptors = true;
+#endif
 	platform_set_drvdata(pdev, ctlr);
+
+init_completion(&ms->done);
 
 	return spi_register_controller(ctlr);//spi contrtoller is handed over to the linux spi core
 
 }
 
+
+static irqreturn_t my_spi_irq_handler(int irq, void *dev_id)
+{
+        struct my_spi *ms = dev_id;
+
+        u32 cs;
+
+        cs = readl(ms->regs + SPI_CS);
+
+        if (!(cs & SPI_CS_DONE))
+                return IRQ_NONE;
+
+        complete(&ms->done);
+
+
+/*
+ 
+ transfer_one()
+
+↓
+
+reinit_completion()
+
+↓
+
+Select Slave
+
+↓
+
+Enable Interrupt
+
+↓
+
+Start Transfer
+
+↓
+
+Write TX FIFO
+
+↓
+
+wait_for_completion()
+        │
+        │ (CPU sleeps)
+        ▼
+SPI Hardware
+
+↓
+
+Transfer Complete
+
+↓
+
+Interrupt
+
+↓
+
+ISR
+
+↓
+
+complete()
+
+↓
+
+transfer_one() wakes up
+
+↓
+
+Read RX FIFO
+
+↓
+
+Disable TA
+
+↓
+
+Return to SPI Core
+ */
+
+
+        return IRQ_HANDLED;
+}
 
 static int my_spi_setup(struct spi_device *spi)
 {
@@ -240,8 +368,73 @@ static int my_spi_transfer_one(struct spi_controller *ctlr,
                                struct spi_device *spi,
                                struct spi_transfer *xfer)
 {
+
+/*Application
+     │
+     ▼
+Client Driver (MCP3008)
+     │
+     │ spi_sync()
+     ▼
+SPI Core
+     │
+     │ Calls transfer_one()
+     ▼
+bcm2835_spi_transfer_one()
+     │
+     │ 1. Select Slave (CS LOW)
+     │
+     │ 2. Set Transfer Active (TA)
+     │
+     │ 3. Start Clock
+     │
+     │ 4. Send/Receive Data
+     │
+     │ 5. Wait until DONE
+     │
+     │ 6. Deassert CS (CS HIGH)
+     ▼
+Return to SPI Core
+     │
+     ▼
+Return to Client Driver*/
+
+	/*The SPI controller driver selects the slave by programming the CS register inside its transfer_one() callback. This callback is invoked by the SPI Core when the client driver requests a transfer using spi_sync() or spi_async().*/
+
 	struct my_spi *ms;
 	ms = spi_controller_get_devdata(ctlr);
+
+	//u32 cs;
+	/*prepare for completion*/
+	reinit_completion(&ms->done);
+/*---------------------------------------------------------------*/
+/* Configure DMA */
+dmaengine_slave_config(...);
+
+/* Map CPU buffer for DMA */
+dma_addr = dma_map_single(&spi->dev,
+                          (void *)xfer->tx_buf,
+                          xfer->len,
+                          DMA_TO_DEVICE);
+
+if (dma_mapping_error(&spi->dev, dma_addr))
+        return -ENOMEM;
+
+/* Prepare DMA descriptor */
+desc = dmaengine_prep_slave_single(ms->tx_dma_chan,
+                                   dma_addr,
+                                   xfer->len,
+                                   DMA_MEM_TO_DEV,
+                                   DMA_PREP_INTERRUPT |
+                                   DMA_CTRL_ACK);
+
+/* Submit descriptor */
+cookie = dmaengine_submit(desc);
+/*---------------------------------------------------------------*/
+
+/* Enable SPI */
+cs |= BCM2835_SPI_CS_TA;
+
 
 	const u8 *tx_buf;
         u8 *rx_buf;
@@ -257,6 +450,9 @@ static int my_spi_transfer_one(struct spi_controller *ctlr,
 
 	cs &= ~0x3; //clear cs
         cs |= spi->chip_select; //select the slave	
+
+/*enable DONE interrupt*/
+	cs |= SPI_CS_INTR;
 
 	cs |= BCM2835_SPI_CS_TA;//set the transfer active bit
         writel(cs, ms->regs + SPI_CS);
@@ -293,7 +489,7 @@ DONE bit = 1*/
 #endif
 
 //unsigned int len;
-
+#if 0 /*polling method for 4bytes
 len = xfer->len;
 
     while (len--)
@@ -381,6 +577,20 @@ Master receives data
         if (rx_buf)
             rx_buf++;
     }
+#endif
+
+
+/* Fill TX FIFO */
+    for (int i = 0; i < tfr->len; i++)
+        writel(tfr->tx_buf[i], ms->regs + SPI_FIFO);
+
+    /* Sleep until ISR wakes us */
+    wait_for_completion(&ms->done);
+
+    /* Read RX FIFO */
+    for (int i = 0; i < tfr->len; i++)
+        tfr->rx_buf[i] = readl(ms->regs + SPI_FIFO);
+
 
     /* Disable SPI transfer */
     cs = readl(ms->regs + SPI_CS);
